@@ -1,0 +1,80 @@
+name: Render video
+# Run: Actions -> "Render video" -> Run workflow. Result: Artifacts -> video_full / video_lite (final.mp4, 1080x1920, voice included).
+on:
+  workflow_dispatch:
+    inputs:
+      look:
+        description: 'Light: full | lite | both'
+        default: 'full'
+        type: choice
+        options: [full, lite, both]
+      quality:
+        description: 'final = 1080x1920, preview = 540x960 (fast)'
+        default: 'final'
+        type: choice
+        options: [final, preview]
+env:
+  VIDEO: 02_sliced_bread
+  TOTAL: 2085          # frames of the video (69.5 s * 30 fps)
+  CHUNKS: 8
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm}
+      - run: npm ci
+      - run: npm run gates
+  render:
+    needs: gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        look: ${{ fromJSON(inputs.look == 'both' && '["lite","full"]' || format('["{0}"]', inputs.look)) }}
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm}
+      - run: npm ci
+      - name: Render chunk ${{ matrix.chunk }} (${{ matrix.look }})
+        env:
+          REMOTION_LOOK: ${{ matrix.look }}
+        run: |
+          PER=$(( (TOTAL + CHUNKS - 1) / CHUNKS ))
+          A=$(( ${{ matrix.chunk }} * PER ))
+          B=$(( A + PER - 1 )); [ $B -gt $((TOTAL-1)) ] && B=$((TOTAL-1))
+          COMP=Video; [ "${{ inputs.quality }}" = "preview" ] && COMP=Preview
+          mkdir -p out
+          npx remotion render src/index.ts $COMP out/chunk_${{ matrix.chunk }}.mp4 --frames=$A-$B --gl=swangle --muted --concurrency=2 --codec=h264 --crf=18 --image-format=jpeg --jpeg-quality=95
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk_${{ matrix.look }}_${{ matrix.chunk }}
+          path: out/chunk_${{ matrix.chunk }}.mp4
+          retention-days: 2
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        look: ${{ fromJSON(inputs.look == 'both' && '["lite","full"]' || format('["{0}"]', inputs.look)) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk_${{ matrix.look }}_*
+          path: chunks
+          merge-multiple: false
+      - name: Concat + voice
+        run: |
+          for i in 0 1 2 3 4 5 6 7; do echo "file 'chunks/chunk_${{ matrix.look }}_$i/chunk_$i.mp4'" >> list.txt; done
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy silent.mp4
+          ffmpeg -y -i silent.mp4 -i public/02_sliced_bread/voice.mp3 -c:v copy -c:a aac -b:a 192k -shortest final.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video_${{ matrix.look }}
+          path: final.mp4
+          retention-days: 14
